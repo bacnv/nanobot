@@ -232,15 +232,19 @@ def _command_error_message(exc: Exception) -> str:
     return str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
 
 
-def _model_command_status(loop) -> str:
+def _model_command_status(loop, session_key: str | None = None) -> str:
     names = _model_preset_names(loop)
     active = _active_model_preset_name(loop)
-    return "\n".join([
+    route = loop.model_routes.get_session(session_key) if session_key and hasattr(loop, "model_routes") else None
+    lines = [
         "## Model",
-        f"- Current model: `{loop.model}`",
-        f"- Current preset: `{active}`",
+        f"- Current default/global model: `{loop.model}`",
+        f"- Current default/global preset: `{active}`",
+        f"- This session preset: `{route or 'default'}`",
         f"- Available presets: {_format_preset_names(names)}",
-    ])
+    ]
+    lines.append("- Topic-safe commands: `/model here <preset>`, `/model here default`, `/model once <preset>`, `/model routes`")
+    return "\n".join(lines)
 
 
 async def cmd_model(ctx: CommandContext) -> OutboundMessage:
@@ -253,16 +257,51 @@ async def cmd_model(ctx: CommandContext) -> OutboundMessage:
         return OutboundMessage(
             channel=ctx.msg.channel,
             chat_id=ctx.msg.chat_id,
-            content=_model_command_status(loop),
+            content=_model_command_status(loop, ctx.key),
             metadata=metadata,
         )
 
     parts = args.split()
+    names = _model_preset_names(loop)
+
+    if parts[0] == "routes":
+        routes = loop.model_routes.sessions() if hasattr(loop, "model_routes") else {}
+        lines = ["## Model routes"]
+        if not routes:
+            lines.append("No session routes configured.")
+        else:
+            for key, preset in sorted(routes.items()):
+                lines.append(f"- `{key}` → `{preset}`")
+        return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content="\n".join(lines), metadata=metadata)
+
+    if parts[0] == "here":
+        if len(parts) != 2:
+            content = "Usage: `/model here <preset>` or `/model here default`"
+        elif parts[1] == "default":
+            loop.model_routes.clear_session(ctx.key)
+            content = f"Cleared model route for this session: `{ctx.key}`."
+        elif parts[1] not in names or parts[1] == "default":
+            content = f"Unknown preset `{parts[1]}`. Available presets: {_format_preset_names(names)}"
+        else:
+            loop.model_routes.set_session(ctx.key, parts[1])
+            content = f"Set this session/topic model preset to `{parts[1]}`.\nSession: `{ctx.key}`"
+        return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=content, metadata=metadata)
+
+    if parts[0] == "once":
+        if len(parts) != 2:
+            content = "Usage: `/model once <preset>`"
+        elif parts[1] not in names or parts[1] == "default":
+            content = f"Unknown preset `{parts[1]}`. Available presets: {_format_preset_names(names)}"
+        else:
+            loop._one_shot_model_routes[ctx.key] = parts[1]
+            content = f"Next non-command turn in this session will use `{parts[1]}` once."
+        return OutboundMessage(channel=ctx.msg.channel, chat_id=ctx.msg.chat_id, content=content, metadata=metadata)
+
     if len(parts) != 1:
         return OutboundMessage(
             channel=ctx.msg.channel,
             chat_id=ctx.msg.chat_id,
-            content="Usage: `/model [preset]`",
+            content="Usage: `/model [preset]`, `/model here <preset>`, `/model once <preset>`, `/model routes`",
             metadata=metadata,
         )
 
@@ -283,7 +322,8 @@ async def cmd_model(ctx: CommandContext) -> OutboundMessage:
 
     max_tokens = getattr(getattr(loop.provider, "generation", None), "max_tokens", None)
     lines = [
-        f"Switched model preset to `{loop.model_preset}`.",
+        f"Switched default/global model preset to `{loop.model_preset}`.",
+        "Note: for Telegram topics, prefer `/model here <preset>` to avoid changing the default for other sessions.",
         f"- Model: `{loop.model}`",
         f"- Context window: {loop.context_window_tokens}",
     ]

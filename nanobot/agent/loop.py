@@ -19,6 +19,7 @@ from nanobot.agent.autocompact import AutoCompact
 from nanobot.agent.context import ContextBuilder
 from nanobot.agent.hook import AgentHook, CompositeHook
 from nanobot.agent.memory import Consolidator, Dream
+from nanobot.agent.model_routes import ModelRouteStore
 from nanobot.agent.progress_hook import AgentProgressHook
 from nanobot.agent.runner import _MAX_INJECTIONS_PER_TURN, AgentRunner, AgentRunSpec
 from nanobot.agent.subagent import SubagentManager
@@ -295,6 +296,8 @@ class AgentLoop:
             model=self.model,
         )
         self.model_presets: dict[str, ModelPresetConfig] = model_presets or {}
+        self.model_routes = ModelRouteStore()
+        self._one_shot_model_routes: dict[str, str] = {}
         self._active_preset: str | None = None
         if model_preset:
             self.set_model_preset(model_preset, publish_update=False)
@@ -502,12 +505,29 @@ class AgentLoop:
         else:
             effective_key = f"{channel}:{chat_id}"
 
+        request_metadata = dict(metadata or {})
+        route_preset = self._resolve_model_route_preset(effective_key)
+        if route_preset:
+            try:
+                route_snapshot = self._provider_snapshot_for_preset(route_preset)
+                request_metadata["runtime_model"] = route_snapshot.model
+                request_metadata["runtime_model_preset"] = route_preset
+                if route_snapshot.context_window_tokens is not None:
+                    request_metadata["runtime_context_window_tokens"] = route_snapshot.context_window_tokens
+            except Exception as exc:
+                logger.warning(
+                    "Ignoring model route preset {!r} while setting tool context for session {}: {}",
+                    route_preset,
+                    effective_key,
+                    exc,
+                )
+
         request_ctx = RequestContext(
             channel=channel,
             chat_id=chat_id,
             message_id=message_id,
             session_key=effective_key,
-            metadata=dict(metadata or {}),
+            metadata=request_metadata,
         )
 
         for name in self.tools.tool_names:
@@ -519,6 +539,28 @@ class AgentLoop:
     def _runtime_chat_id(msg: InboundMessage) -> str:
         """Return the chat id shown in runtime metadata for the model."""
         return str(msg.metadata.get("context_chat_id") or msg.chat_id)
+
+    def _resolve_model_route_preset(self, session_key: str | None, *, consume_once: bool = False) -> str | None:
+        """Resolve the model preset for this turn without changing global state."""
+        if not session_key:
+            return None
+        preset = (
+            self._one_shot_model_routes.pop(session_key, None)
+            if consume_once
+            else self._one_shot_model_routes.get(session_key)
+        )
+        if preset:
+            return preset
+        if session_key.startswith("cron:"):
+            cron_job_id = session_key.split(":", 1)[1]
+            cron_preset = self.model_routes.get_cron(cron_job_id)
+            if cron_preset:
+                return cron_preset
+        return self.model_routes.get_session(session_key)
+
+    def _provider_snapshot_for_preset(self, preset: str) -> ProviderSnapshot:
+        """Build a provider/model snapshot for a routed preset without applying it globally."""
+        return self._build_model_preset_snapshot(preset)
 
     async def _build_bus_progress_callback(
         self, msg: InboundMessage
@@ -600,8 +642,16 @@ class AgentLoop:
         session: Session,
         history: list[dict[str, Any]],
         pending_summary: str | None,
+        *,
+        turn_model: str | None = None,
+        turn_model_preset: str | None = None,
     ) -> list[dict[str, Any]]:
         """Build the initial message list for the LLM turn."""
+        session_metadata = dict(session.metadata or {})
+        if turn_model:
+            session_metadata["runtime_model"] = turn_model
+        if turn_model_preset:
+            session_metadata["runtime_model_preset"] = turn_model_preset
         return self.context.build_messages(
             history=history,
             current_message=image_generation_prompt(msg.content, msg.metadata),
@@ -610,7 +660,7 @@ class AgentLoop:
             chat_id=self._runtime_chat_id(msg),
             sender_id=msg.sender_id,
             session_summary=pending_summary,
-            session_metadata=session.metadata,
+            session_metadata=session_metadata,
         )
 
     async def _dispatch_command_inline(
@@ -685,6 +735,31 @@ class AgentLoop:
         Returns (final_content, tools_used, messages, stop_reason, had_injections).
         """
         self._sync_subagent_runtime_limits()
+        route_preset = self._resolve_model_route_preset(session_key, consume_once=True)
+        turn_provider = self.provider
+        turn_model = self.model
+        turn_context_window_tokens = self.context_window_tokens
+        if route_preset:
+            try:
+                snapshot = self._provider_snapshot_for_preset(route_preset)
+                turn_provider = snapshot.provider
+                turn_model = snapshot.model
+                if snapshot.context_window_tokens is not None:
+                    turn_context_window_tokens = snapshot.context_window_tokens
+                logger.info(
+                    "Using model preset {!r} for session {}: {}",
+                    route_preset,
+                    session_key,
+                    turn_model,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Ignoring model route preset {!r} for session {}: {}",
+                    route_preset,
+                    session_key,
+                    exc,
+                )
+        turn_runner = self.runner if turn_provider is self.provider else AgentRunner(turn_provider)
 
         loop_hook = AgentProgressHook(
             on_progress=on_progress,
@@ -762,10 +837,10 @@ class AgentLoop:
         active_session_key = session.key if session else session_key
         file_state_token = bind_file_states(self._file_state_store.for_session(active_session_key))
         try:
-            result = await self.runner.run(AgentRunSpec(
+            result = await turn_runner.run(AgentRunSpec(
                 initial_messages=initial_messages,
                 tools=self.tools,
-                model=self.model,
+                model=turn_model,
                 max_iterations=self.max_iterations,
                 max_tool_result_chars=self.max_tool_result_chars,
                 hook=hook,
@@ -773,7 +848,7 @@ class AgentLoop:
                 concurrent_tools=True,
                 workspace=self.workspace,
                 session_key=session.key if session else None,
-                context_window_tokens=self.context_window_tokens,
+                context_window_tokens=turn_context_window_tokens,
                 context_block_limit=self.context_block_limit,
                 provider_retry_mode=self.provider_retry_mode,
                 progress_callback=on_progress,
@@ -1339,8 +1414,28 @@ class AgentLoop:
         }
         ctx.history = ctx.session.get_history(**_hist_kwargs)
 
+        turn_model = self.model
+        turn_model_preset = self._resolve_model_route_preset(ctx.session_key) or self.model_preset
+        if turn_model_preset:
+            try:
+                turn_model = self._provider_snapshot_for_preset(turn_model_preset).model
+            except Exception as exc:
+                logger.warning(
+                    "Ignoring model route preset {!r} while building runtime context for session {}: {}",
+                    turn_model_preset,
+                    ctx.session_key,
+                    exc,
+                )
+                turn_model_preset = self.model_preset
+                turn_model = self.model
+
         ctx.initial_messages = self._build_initial_messages(
-            ctx.msg, ctx.session, ctx.history, ctx.pending_summary
+            ctx.msg,
+            ctx.session,
+            ctx.history,
+            ctx.pending_summary,
+            turn_model=turn_model,
+            turn_model_preset=turn_model_preset,
         )
         ctx.user_persisted_early = self._persist_user_message_early(
             ctx.msg, ctx.session

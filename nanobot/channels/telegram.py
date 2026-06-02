@@ -903,16 +903,20 @@ class TelegramChannel(BaseChannel):
     def _build_message_metadata(message, user) -> dict:
         """Build common Telegram inbound metadata payload."""
         reply_to = getattr(message, "reply_to_message", None)
-        return {
+        message_thread_id = getattr(message, "message_thread_id", None)
+        metadata = {
             "message_id": message.message_id,
             "user_id": user.id,
             "username": user.username,
             "first_name": user.first_name,
             "is_group": message.chat.type != "private",
-            "message_thread_id": getattr(message, "message_thread_id", None),
+            "message_thread_id": message_thread_id,
             "is_forum": bool(getattr(message.chat, "is_forum", False)),
             "reply_to_message_id": getattr(reply_to, "message_id", None) if reply_to else None,
         }
+        if message_thread_id is not None:
+            metadata["context_chat_id"] = f"telegram:{message.chat_id}:topic:{message_thread_id}"
+        return metadata
 
     async def _extract_reply_context(self, message) -> str | None:
         """Extract text from the message being replied to, if any."""

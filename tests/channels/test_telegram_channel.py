@@ -668,6 +668,37 @@ def test_derive_topic_session_key_none_without_thread() -> None:
         assert TelegramChannel._derive_topic_session_key(message) is None
 
 
+
+def test_build_message_metadata_sets_topic_context_chat_id() -> None:
+    message = SimpleNamespace(
+        message_id=11,
+        chat=SimpleNamespace(type="supergroup", is_forum=True),
+        chat_id=-1003922843697,
+        message_thread_id=30,
+        reply_to_message=None,
+    )
+    user = SimpleNamespace(id=897581520, username="bacnv", first_name="Bac")
+
+    metadata = TelegramChannel._build_message_metadata(message, user)
+
+    assert metadata["message_thread_id"] == 30
+    assert metadata["context_chat_id"] == "telegram:-1003922843697:topic:30"
+
+def test_build_message_metadata_omits_context_chat_id_without_topic() -> None:
+    message = SimpleNamespace(
+        message_id=12,
+        chat=SimpleNamespace(type="supergroup", is_forum=True),
+        chat_id=-1003922843697,
+        message_thread_id=None,
+        reply_to_message=None,
+    )
+    user = SimpleNamespace(id=897581520, username="bacnv", first_name="Bac")
+
+    metadata = TelegramChannel._build_message_metadata(message, user)
+
+    assert metadata["message_thread_id"] is None
+    assert "context_chat_id" not in metadata
+
 def test_get_extension_falls_back_to_original_filename() -> None:
     channel = TelegramChannel(TelegramConfig(), MessageBus())
 

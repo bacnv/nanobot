@@ -68,8 +68,8 @@ async def test_model_command_lists_current_and_available_presets(tmp_path) -> No
 
     out = await cmd_model(_ctx(loop, "/model"))
 
-    assert "Current model: `base-model`" in out.content
-    assert "Current preset: `default`" in out.content
+    assert "Current default/global model: `base-model`" in out.content
+    assert "Current default/global preset: `default`" in out.content
     assert "Available presets: `default`, `fast`" in out.content
     assert "`fast`" in out.content
     assert out.metadata == {"render_as": "text"}
@@ -81,7 +81,7 @@ async def test_model_command_switches_preset(tmp_path) -> None:
 
     out = await cmd_model(_ctx(loop, "/model fast", args="fast"))
 
-    assert "Switched model preset to `fast`." in out.content
+    assert "Switched default/global model preset to `fast`." in out.content
     assert "Model: `openai/gpt-4.1`" in out.content
     assert loop.model_preset == "fast"
     assert loop.model == "openai/gpt-4.1"
@@ -97,7 +97,7 @@ async def test_model_command_switches_back_to_default(tmp_path) -> None:
 
     out = await cmd_model(_ctx(loop, "/model default", args="default"))
 
-    assert "Switched model preset to `default`." in out.content
+    assert "Switched default/global model preset to `default`." in out.content
     assert loop.model_preset == "default"
     assert loop.model == "base-model"
     assert loop.context_window_tokens == 1000
@@ -135,7 +135,7 @@ async def test_model_command_registered_as_exact_and_prefix(tmp_path) -> None:
     out = await router.dispatch(_ctx(loop, "/model fast"))
 
     assert out is not None
-    assert "Switched model preset" in out.content
+    assert "Switched default/global model preset" in out.content
     assert loop.model_preset == "fast"
 
 

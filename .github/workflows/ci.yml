@@ -2,13 +2,9 @@ name: Test Suite
 
 on:
   push:
-    branches: [main]
-    paths-ignore:
-      - docs/**
+    branches: [main, nightly]
   pull_request:
-    branches: [main]
-    paths-ignore:
-      - docs/**
+    branches: [main, nightly]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
